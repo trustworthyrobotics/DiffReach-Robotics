@@ -19,7 +19,7 @@ This repository contains robotics applications on certified training of neural d
 
 ## Code Release
 
-The full implementation and documentation will be released in **June 2026**.
+[DiffReach](https://github.com/trustworthyrobotics/DiffReach) is already available. The full implementation and documentation in this repository will be released soon. 
 
 ---
 
