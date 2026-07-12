@@ -1,0 +1,14 @@
+*.pyc
+output/
+outputs/
+datasets/
+.DS_Store
+.vscode/
+wandb/
+*.sh
+experiments/
+exp_qual/
+*.scad
+*/dep/
+experiments_rebuttal/
+jax_cache/
