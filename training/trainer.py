@@ -1,5 +1,6 @@
 # trainers/trainer.py
 from __future__ import annotations
+from collections.abc import Sized
 from typing import Dict, Optional
 
 import jax
@@ -10,6 +11,28 @@ import numpy as np
 from training.losses_metrics import make_linear_step_weights
 
 from utils.logging import Logger
+
+
+class _MetricMeans:
+    def __init__(self):
+        self.sums = {}
+        self.counts = {}
+
+    def add(self, metrics, batch_size):
+        # Optional diagnostics use only the examples in batches that reported them.
+        for name, value in metrics.items():
+            self.sums[name] = self.sums.get(name, 0) + batch_size * np.asarray(value, dtype=np.float64)
+            self.counts[name] = self.counts.get(name, 0) + batch_size
+
+    def mean(self, loader_name):
+        if not self.counts:
+            raise ValueError(f"{loader_name} loader is empty")
+        return {name: total / self.counts[name] for name, total in self.sums.items()}
+
+
+def _log_fields(prefix, metrics):
+    return {f"{prefix}/{name}": np.asarray(value).tolist() for name, value in metrics.items()}
+
 
 class Trainer:
     """
@@ -41,14 +64,19 @@ class Trainer:
         self.key = jax.random.PRNGKey(seed)
 
         self.logger = logger
-        self._wandb_cfg = self.cfg["wandb"]
-        self._log_every = int(self._wandb_cfg["log_every"])
+        wandb_cfg = self.cfg.get("wandb", {})
+        self._log_every = int(wandb_cfg.get("log_every", 1)) if logger is not None else 1
         assert self._log_every > 0
-        self._save_ckpts_to_wandb = bool(self._wandb_cfg["save_checkpoints"])
-        self._wandb_enabled = bool(self._wandb_cfg["enabled"]) and (self.logger is not None)
+        self._save_ckpts_to_wandb = (
+            logger is not None and wandb_cfg.get("enabled", False) and wandb_cfg.get("save_checkpoints", False)
+        )
 
         # Learning-rate schedule is defined over the full optimization horizon.
         steps_per_epoch = len(self.train_loader)
+        if steps_per_epoch == 0:
+            raise ValueError("Training loader is empty")
+        if isinstance(self.val_loader, Sized) and len(self.val_loader) == 0:
+            raise ValueError("Validation loader is empty")
         self.total_steps = max(1, steps_per_epoch * self.cfg["n_epoch"])
         if self.cfg["lr_scheduler"]["type"] == "cos":
             self.lr_schedule = optax.cosine_decay_schedule(init_value=self.cfg["lr_scheduler"]["lr_init"], decay_steps=self.total_steps, alpha=0.0)
@@ -136,9 +164,6 @@ class Trainer:
     def run(self):
         # Only "mid" mode enables the reachability term from the first step.
         reach_enabled = self.reach_mode == "mid"
-        latest_reach_vol = 0
-        latest_reach_penalty = 0
-        curr_reach_eps = 0.0
         last_T = self.T_init
         for epoch in range(1, self.cfg["n_epoch"] + 1):
             curr_T = int(self.T_schedule(epoch))
@@ -149,10 +174,12 @@ class Trainer:
             if self.reach_mode == "after" and epoch >= int(self.reach_after * self.cfg["n_epoch"]):
                 reach_enabled = True
             # ---- train ----
-            train_losses = []
-            for it, batch in enumerate(self.train_loader):
+            train_metrics = _MetricMeans()
+            for batch in self.train_loader:
                 X = batch["observations"]
                 U = batch["actions"]
+                if X.shape[0] == 0:
+                    continue
 
                 # Training uses a scheduled rollout horizon, while validation stays fixed.
                 X = X[:, :curr_T + 1, :]
@@ -165,44 +192,43 @@ class Trainer:
                 curr_reach_eps = jnp.array(self.reach_eps_schedule(self.global_step))
                 self.model, self.opt_state, loss, metrics = self._train_step(self.model, self.opt_state, X, U, subk, run_reach, curr_reach_eps)
 
-                if run_reach:
-                    latest_reach_vol = metrics["reach_volume"]
-                    latest_reach_penalty = metrics["reach_penalty"]
-
-                train_losses.append(float(loss))
-                if (self.global_step % self._log_every == 0):
+                batch_metrics = jax.device_get({**metrics, "loss": loss})
+                train_metrics.add(batch_metrics, X.shape[0])
+                if self.logger is not None and self.global_step % self._log_every == 0:
+                    iter_fields = _log_fields("train", batch_metrics)
+                    iter_fields["train/iter_loss"] = iter_fields.pop("train/loss")
                     self.logger.log(
-                        {"train/iter_loss": float(loss), "train/reach_volume": float(latest_reach_vol), "train/reach_penalty": float(latest_reach_penalty),
-                         "train/mse": float(metrics["mse"]),
+                        {**iter_fields,
                          "lr": self._current_lr(), "epoch": epoch, "global_step": self.global_step,
                          "reach_eps": float(curr_reach_eps)},
                         step=self.global_step
                     )
                 self.global_step += 1
 
-            tr_loss = float(np.mean(train_losses)) if train_losses else float("nan")
+            train_means = train_metrics.mean("Training")
 
             # ---- validate ----
-            val_losses = []
+            val_metrics = _MetricMeans()
             for val_batch in self.val_loader:
                 Xv = val_batch["observations"]
                 Uv = val_batch["actions"]
+                if Xv.shape[0] == 0:
+                    continue
                 Xv = Xv[:, :self.T_valid + 1, :]
                 Uv = Uv[:, :self.T_valid, :]
                 self.key, subk = jax.random.split(self.key)
                 vloss, vmetrics = self._eval_step(self.model, Xv, Uv, subk, False, curr_reach_eps)
-                val_losses.append(float(vloss))
-            va_loss = float(np.mean(val_losses)) if val_losses else float("nan")
+                val_metrics.add(jax.device_get({**vmetrics, "loss": vloss}), Xv.shape[0])
+            val_means = val_metrics.mean("Validation")
+            va_loss = float(val_means["loss"])
 
-            self.logger.log(
-                {"train/loss": tr_loss, "val/loss": va_loss,
-                 "train/mse": float(metrics["mse"]),
-                 "val/reach_volume": float(vmetrics.get("reach_volume", 0.0)), "val/reach_penalty": float(vmetrics.get("reach_penalty", 0.0)),
-                 "val/mse": float(vmetrics["mse"]),
-                    "lr": self._current_lr(), "epoch": epoch, "T": int(curr_T),
-                    "global_step": self.global_step},
-                step=self.global_step
-            )
+            if self.logger is not None:
+                self.logger.log(
+                    {**_log_fields("train", train_means), **_log_fields("val", val_means),
+                     "lr": self._current_lr(), "epoch": epoch, "T": curr_T,
+                     "global_step": self.global_step},
+                    step=self.global_step
+                )
 
             # ---- ckpt ----
             if va_loss < self.best_val:
@@ -210,15 +236,14 @@ class Trainer:
                 path_base = f"{self.out_dir}/best_model"
                 self.save_fn(path_base, self.model, self.opt_state, self.global_step, self.cfg_full)
 
-                if self._wandb_enabled and self._save_ckpts_to_wandb:
+                if self._save_ckpts_to_wandb:
                     self.logger.save(path_base + ".eqx")
                     self.logger.save(path_base + ".npz")
 
             if epoch == self.cfg["n_epoch"]:
                 path_base = f"{self.out_dir}/last_model"
-                self.save_fn(path_base, self.model, self.opt_state, self.global_step, self.cfg_full
-                )
-                if self._wandb_enabled and self._save_ckpts_to_wandb:
+                self.save_fn(path_base, self.model, self.opt_state, self.global_step, self.cfg_full)
+                if self._save_ckpts_to_wandb:
                     self.logger.save(path_base + ".eqx")
                     self.logger.save(path_base + ".npz")
 

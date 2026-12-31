@@ -24,8 +24,8 @@ class T_Dynamics(eqx.Module):
     delta_u: bool = eqx.field(static=True)
     arch: Tuple[int, ...] = eqx.field(static=True)
     pred_mode: str = eqx.field(static=True)
-    stem_size: Array = eqx.field(static=True)
-    bar_size: Array = eqx.field(static=True)
+    stem_size: tuple[float, ...] | None = eqx.field(static=True)
+    bar_size: tuple[float, ...] | None = eqx.field(static=True)
     abs_pose: bool = eqx.field(static=True)
 
     # ---- learnable parts ----
@@ -52,11 +52,12 @@ class T_Dynamics(eqx.Module):
         self.pred_mode = str(train_cfg.get("pred_mode", "state"))
         if self.pred_mode == "state":
             self.Ds = int(data_cfg["state_dim"])
+            self.stem_size = self.bar_size = None
         elif self.pred_mode == "pose":
             self.Ds = int(data_cfg["pose_dim"])
             scale = float(data_cfg["scale"])
-            self.stem_size = jnp.array(data_cfg["stem_size"]) / scale
-            self.bar_size = jnp.array(data_cfg["bar_size"]) / scale
+            self.stem_size = tuple(v / scale for v in data_cfg["stem_size"])
+            self.bar_size = tuple(v / scale for v in data_cfg["bar_size"])
 
             self.delta_u = False  # override for pose prediction
 
@@ -90,14 +91,14 @@ class T_Dynamics(eqx.Module):
             x_obj = x[:self.Ds]
             x_pusher = x[-self.Du:]
             if self.pred_mode == "state":
-                x_rel = x_obj - x_pusher.repeat(self.Ds // self.Du, axis=-1)
+                x_rel = x_obj - jnp.tile(x_pusher, self.Ds // self.Du)
             elif self.pred_mode == "pose":
                 x_rel = jnp.concatenate([x_obj[:self.Du] - x_pusher, x_obj[self.Du:]], axis=-1)
             dx_obj = x_rel + self.mlp(jnp.concatenate([x_rel, u], axis=-1))
             x_pusher_next = x_pusher + u
 
             if self.pred_mode == "state":
-                x_obj_next = dx_obj + x_pusher_next.repeat(self.Ds // self.Du, axis=-1)
+                x_obj_next = dx_obj + jnp.tile(x_pusher_next, self.Ds // self.Du)
             elif self.pred_mode == "pose":
                 x_obj_next = jnp.concatenate([dx_obj[:self.Du] + x_pusher_next, dx_obj[self.Du:]], axis=-1)
             return jnp.concatenate([x_obj_next, x_pusher_next], axis=-1)
@@ -105,7 +106,7 @@ class T_Dynamics(eqx.Module):
             output = x + self.mlp(jnp.concatenate([x, u], axis=-1))
             if self.delta_u:
                 if self.pred_mode == "state":
-                    return output - u.repeat(self.Ds // self.Du, axis=-1)
+                    return output - jnp.tile(u, self.Ds // self.Du)
                 elif self.pred_mode == "pose":
                     return jnp.concatenate([output[:self.Du] - u, output[self.Du:]], axis=-1)
             else:

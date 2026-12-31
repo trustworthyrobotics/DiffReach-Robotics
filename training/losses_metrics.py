@@ -1,16 +1,13 @@
 # trainers/losses_metrics.py
 from __future__ import annotations
+import math
 from typing import Optional, Dict, Union
 
 import jax
 import jax.numpy as jnp
 import equinox as eqx
 
-import sys
-sys.path.append('DiffReach')
-from DiffReach.src.reachability import DT_Plan_Reach, CT_Plan_Reach, CT_Ctl_Reach
-from DiffReach.src.utils.box_set import calculate_volume, prepare_initial_set_v2
-from DiffReach.src.settings import CONFIG
+from utils.diffreach import CT_Ctl_Reach, CT_Plan_Reach, DT_Plan_Reach, calculate_volume, prepare_initial_set_v2
 
 Array = jnp.ndarray
 
@@ -50,6 +47,46 @@ class MSELoss(eqx.Module):
 
         return loss, {"mse": loss, "mse_per_step": mse_t}
 
+def _steps_per_control(dyn_frequency, ctl_frequency):
+    if not all(math.isfinite(f) and f > 0 for f in (dyn_frequency, ctl_frequency)):
+        raise ValueError("Dynamics and control frequencies must be finite and positive")
+    ratio = dyn_frequency / ctl_frequency
+    if not math.isfinite(ratio) or ratio < 1 or not math.isclose(ratio, round(ratio), rel_tol=1e-12):
+        raise ValueError("dyn_frequency / ctl_frequency must be a positive integer")
+    return round(ratio)
+
+
+def _verify_penalty(mode, analyzer, rhs, lo, hi, U, controller=None, references=None):
+    # DiffReach flattens [example, split] in that order. Each partition
+    # gets its example's entire sequence, with one plan per partition.
+    partitions, dim = lo.shape
+    repeats = partitions // U.shape[0]
+    steps = U.shape[1]
+    if mode == "ct_ctl":
+        steps *= analyzer.n_steps_per_control
+        _, lower, upper, _, included = analyzer.verify_w_model(
+            rhs, controller, lo, hi, n_total_steps=steps,
+            reference_seq=references.repeat(repeats, axis=0),
+        )
+    else:
+        _, lower, upper, _, included = analyzer.verify_w_model(
+            rhs, lo, hi, n_total_steps=steps,
+            action_seq=U.repeat(repeats, axis=0)[:, None],
+        )
+        lower, upper = lower.squeeze(axis=1), upper.squeeze(axis=1)
+
+    # Keep the initial box and every integration step in the same trajectory.
+    expected = (partitions, steps + 1, dim)
+    if lower.shape != expected or upper.shape != expected:
+        raise ValueError(f"Expected reach bounds {expected}, got {lower.shape} and {upper.shape}")
+    volume = calculate_volume(lower, upper, union_init=False, mode="sum") / partitions
+    penalty = jnp.log(1 + volume)
+    metrics = {"reach_volume": volume, "reach_penalty": penalty}
+    if mode != "dt_dyn":
+        metrics["picard_inclusion_rate"] = jnp.mean(included)
+    return penalty, metrics
+
+
 class ReachabilityPenalty(eqx.Module):
     """Computes a reachable-set volume penalty."""
     mode: str = eqx.field(static=True)
@@ -57,21 +94,20 @@ class ReachabilityPenalty(eqx.Module):
     ct_dyn: Optional[Continuous_T_Dynamics] = eqx.field(static=True, default=None)
     
     def __init__(self, mode, state_dim, action_dim, reach_cfg, dyn_frequency, *args, **kwargs):
-        CONFIG["TRUNCATE_TO_AFFINE"] = reach_cfg.get("linear", False)
+        config = {"TRUNCATE_TO_AFFINE": reach_cfg.get("linear", False)}
         self.mode = mode
         if mode == 'dt_dyn':
-            self.reach_analyzer = DT_Plan_Reach(None, state_dim=state_dim, action_dim=action_dim, nn_dyn=True, n_steps_per_plan=1, step_size=1, config=CONFIG)
+            self.reach_analyzer = DT_Plan_Reach(None, state_dim=state_dim, action_dim=action_dim, nn_dyn=True, n_steps_per_plan=1, step_size=1, config=config)
         elif mode == 'ct_dyn':
-            self.reach_analyzer = CT_Plan_Reach(None, state_dim=state_dim, action_dim=action_dim, nn_dyn=True, n_steps_per_plan=1, step_size=1/dyn_frequency, init_remainder=reach_cfg.get("init_remainder", 1e-1), frr_rounds=reach_cfg.get("frr_rounds", 5), frr_stop_ratio=reach_cfg.get("frr_stop_ratio", 0.95), sr_window_size=reach_cfg.get("sr_window_size", 100), config=CONFIG)
+            self.reach_analyzer = CT_Plan_Reach(None, state_dim=state_dim, action_dim=action_dim, nn_dyn=True, n_steps_per_plan=1, step_size=1/dyn_frequency, init_remainder=reach_cfg.get("init_remainder", 1e-1), frr_rounds=reach_cfg.get("frr_rounds", 5), frr_stop_ratio=reach_cfg.get("frr_stop_ratio", 0.95), sr_window_size=reach_cfg.get("sr_window_size", 100), config=config)
         elif mode == 'ct_ctl':
             self.ct_dyn = kwargs.get("ct_dyn", None)
-            self.reach_analyzer = CT_Ctl_Reach(None, state_dim=state_dim, action_dim=action_dim, nn_dyn=True, controller=None, n_steps_per_control=round(dyn_frequency/kwargs.get("ctl_frequency", dyn_frequency)), step_size=1/dyn_frequency, init_remainder=reach_cfg.get("init_remainder", 1e-1), frr_rounds=reach_cfg.get("frr_rounds", 5), frr_stop_ratio=reach_cfg.get("frr_stop_ratio", 0.95), sr_window_size=reach_cfg.get("sr_window_size", 100), reference_dim=kwargs.get("reference_dim", 0), config=CONFIG)
+            self.reach_analyzer = CT_Ctl_Reach(None, state_dim=state_dim, action_dim=action_dim, nn_dyn=True, controller=None, n_steps_per_control=_steps_per_control(dyn_frequency, kwargs.get("ctl_frequency", dyn_frequency)), step_size=1/dyn_frequency, init_remainder=reach_cfg.get("init_remainder", 1e-1), frr_rounds=reach_cfg.get("frr_rounds", 5), frr_stop_ratio=reach_cfg.get("frr_stop_ratio", 0.95), sr_window_size=reach_cfg.get("sr_window_size", 100), reference_dim=kwargs.get("reference_dim", 0), config=config)
         else:
             raise ValueError(f"Unknown mode for ReachabilityPenalty: {mode}")
 
     def __call__(self, model: Union[T_Dynamics, Continuous_T_Dynamics, T_controller], X, U, eps, reach_bs, key, splits_cfg):
         T_reach = U.shape[1]
-        D = model.Dx + model.Du
         # Reachability is estimated on a random subset to keep the extra cost bounded.
         if X.shape[0] > reach_bs:
             perm = jax.random.permutation(key, X.shape[0])
@@ -106,52 +142,44 @@ class ReachabilityPenalty(eqx.Module):
         X_lo = jnp.concatenate([state_lo, jnp.zeros_like(U[:, 0, :])], axis=-1)
         X_up = jnp.concatenate([state_up, jnp.zeros_like(U[:, 0, :])], axis=-1)
         X_lo, X_up = prepare_initial_set_v2(X_lo, X_up, splits_cfg=splits_cfg)
+        references = None
         if self.mode == 'ct_ctl':
-            # Controller verification uses a repeated terminal reference across the rollout.
-            X_tgt = X[:, -1, :model.Ds]
-            U_ref = U.mean(axis=1)
+            target = X[:, -1, :model.Ds]
             if model.ref_act:
-                reference_seq = jnp.concatenate([X_tgt, U_ref], axis=-1)
-            else:
-                reference_seq = X_tgt
-            reference_seq = reference_seq[:, None, :].repeat(T_reach, axis=1)
-            _, r_lo, r_up, _, _ = self.reach_analyzer.verify_w_model(f_wrapper, model, X_lo, X_up, n_total_steps=T_reach * self.reach_analyzer.n_steps_per_control, reference_seq=reference_seq)
-        else:
-            _, r_lo, r_up, _, _ = self.reach_analyzer.verify_w_model(f_wrapper, X_lo, X_up, n_total_steps=T_reach, action_seq=U.repeat(X_up.shape[0]//U.shape[0], axis=0)[:, None])
+                target = jnp.concatenate([target, U.mean(axis=1)], axis=-1)
+            references = target[:, None, :].repeat(T_reach, axis=1)
+        return _verify_penalty(
+            self.mode, self.reach_analyzer, f_wrapper, X_lo, X_up, U, model, references
+        )
 
-        reach_vol = calculate_volume(r_lo.reshape(-1, T_reach + 1, D), r_up.reshape(-1, T_reach + 1, D), union_init=False, mode='sum') / r_lo.shape[0]
-        reach_penalty = jnp.log(1 + reach_vol)
-        return reach_penalty, {"reach_volume": reach_vol, "reach_penalty": reach_penalty}
-    
+
 class ReachabilityPenalty_quad(eqx.Module):
     """Computes a reachable-set volume penalty for the quadrotor setup."""
     mode: str = eqx.field(static=True)
     reach_analyzer: Union[DT_Plan_Reach, CT_Plan_Reach, CT_Ctl_Reach] = eqx.field(static=True)
-    ct_dyn: Optional[Continuous_T_Dynamics] = eqx.field(static=True, default=None)
+    ct_dyn: Optional[Continuous_Quad_Dynamics] = eqx.field(static=True, default=None)
     
     def __init__(self, mode, state_dim, action_dim, reach_cfg, dyn_frequency, *args, **kwargs):
-        CONFIG["TRUNCATE_TO_AFFINE"] = reach_cfg.get("linear", False)
+        config = {"TRUNCATE_TO_AFFINE": reach_cfg.get("linear", False)}
         self.mode = mode
         if mode == 'dt_dyn':
-            self.reach_analyzer = DT_Plan_Reach(None, state_dim=state_dim, action_dim=action_dim, nn_dyn=True, n_steps_per_plan=1, step_size=1, config=CONFIG)
+            self.reach_analyzer = DT_Plan_Reach(None, state_dim=state_dim, action_dim=action_dim, nn_dyn=True, n_steps_per_plan=1, step_size=1, config=config)
         elif mode == 'ct_dyn':
             raise NotImplementedError("Continuous-time dynamics model for quadrotor uses analytical model, not implemented here.")
         elif mode == 'ct_ctl':
             self.ct_dyn = kwargs.get("ct_dyn", None)
-            self.reach_analyzer = CT_Ctl_Reach(None, state_dim=state_dim, action_dim=action_dim, nn_dyn=False, controller=None, n_steps_per_control=round(dyn_frequency/kwargs.get("ctl_frequency", dyn_frequency)), step_size=1/dyn_frequency, init_remainder=reach_cfg.get("init_remainder", 1e-1), frr_rounds=reach_cfg.get("frr_rounds", 5), frr_stop_ratio=reach_cfg.get("frr_stop_ratio", 0.95), sr_window_size=reach_cfg.get("sr_window_size", 100), reference_dim=kwargs.get("reference_dim", 0), config=CONFIG)
+            self.reach_analyzer = CT_Ctl_Reach(None, state_dim=state_dim, action_dim=action_dim, nn_dyn=False, controller=None, n_steps_per_control=_steps_per_control(dyn_frequency, kwargs.get("ctl_frequency", dyn_frequency)), step_size=1/dyn_frequency, init_remainder=reach_cfg.get("init_remainder", 1e-1), frr_rounds=reach_cfg.get("frr_rounds", 5), frr_stop_ratio=reach_cfg.get("frr_stop_ratio", 0.95), sr_window_size=reach_cfg.get("sr_window_size", 100), reference_dim=kwargs.get("reference_dim", 0), config=config)
         else:
             raise ValueError(f"Unknown mode for ReachabilityPenalty: {mode}")
 
     def __call__(self, model: Union[Quad_Dynamics, MLP_Controller], X, U, eps, reach_bs, key, splits_cfg):
-        T_reach = U.shape[1]
-        D = model.Dx + model.Du
         # Reachability is estimated on a random subset to keep the extra cost bounded.
         if X.shape[0] > reach_bs:
             perm = jax.random.permutation(key, X.shape[0])
             idxs = perm[:reach_bs]
             X = X[idxs]
             U = U[idxs]
-        state_init = X[:, 0, :model.Ds]
+        state_init = X[:, 0, :model.Dx]
         state_lo = state_init - eps
         state_up = state_init + eps
 
@@ -172,25 +200,19 @@ class ReachabilityPenalty_quad(eqx.Module):
         X_lo = jnp.concatenate([state_lo, jnp.zeros_like(U[:, 0, :])], axis=-1)
         X_up = jnp.concatenate([state_up, jnp.zeros_like(U[:, 0, :])], axis=-1)
         X_lo, X_up = prepare_initial_set_v2(X_lo, X_up, splits_cfg=splits_cfg)
-        if self.mode == 'ct_ctl':
-            v_cmds = X[:, :-1, -model.Dv:]  # [B, T, Dv]
-            reference_seq = v_cmds
-            T_reach = T_reach * self.reach_analyzer.n_steps_per_control
-            _, r_lo, r_up, _, _ = self.reach_analyzer.verify_w_model(f_wrapper, model, X_lo, X_up, n_total_steps=T_reach, reference_seq=reference_seq)
-        else:
-            _, r_lo, r_up, _, _ = self.reach_analyzer.verify_w_model(f_wrapper, X_lo, X_up, n_total_steps=T_reach, action_seq=U.repeat(X_up.shape[0]//U.shape[0], axis=0)[:, None])
+        references = X[:, :-1, -model.Dv:] if self.mode == 'ct_ctl' else None
+        return _verify_penalty(
+            self.mode, self.reach_analyzer, f_wrapper, X_lo, X_up, U, model, references
+        )
 
-        reach_vol = calculate_volume(r_lo.reshape(-1, T_reach + 1, D), r_up.reshape(-1, T_reach + 1, D), union_init=False, mode='sum') / r_lo.shape[0]
-        reach_penalty = jnp.log(1 + reach_vol)
-        return reach_penalty, {"reach_volume": reach_vol, "reach_penalty": reach_penalty}
-    
+
 class TotalLoss(eqx.Module):
     mse_layer: MSELoss
     reach_layer: Optional[ReachabilityPenalty]
     
     # Reachability configuration.
     lam_reach: float
-    reach_splits: Dict
+    reach_splits: Dict = eqx.field(static=True)
 
     def __init__(self, mode: str, state_dim: int, action_dim: int, reach_cfg: dict, dyn_frequency: float, *args, **kwargs):
         self.mse_layer = MSELoss()
@@ -199,7 +221,7 @@ class TotalLoss(eqx.Module):
         else:
             self.reach_layer = None
         self.lam_reach = reach_cfg.get("weight", 0.0)
-        self.reach_splits = reach_cfg.get("splits", {})
+        self.reach_splits = dict(reach_cfg.get("splits") or {})
 
     def __call__(self, model, X, U, enable_reach, key, step_weights, reach_eps=0.0, reach_bs=32):
         # Base training objective is rollout prediction error.
@@ -226,7 +248,7 @@ class TotalLoss_quad(TotalLoss):
         else:
             self.reach_layer = None
         self.lam_reach = reach_cfg.get("weight", 0.0)
-        self.reach_splits = reach_cfg.get("splits", {})
+        self.reach_splits = dict(reach_cfg.get("splits") or {})
 
 class MSELossCtl(eqx.Module):
     ct_dyn: Continuous_T_Dynamics = eqx.field(static=True)
@@ -315,7 +337,7 @@ class TotalLossCtl(eqx.Module):
     
     # Reachability configuration.
     lam_reach: float
-    reach_splits: Dict
+    reach_splits: Dict = eqx.field(static=True)
 
     def __init__(self, mode: str, state_dim: int, action_dim: int, reach_cfg: dict, dyn_frequency: float, ct_dyn: Continuous_T_Dynamics, *args, **kwargs):
         self.mse_layer = MSELossCtl(ct_dyn, loss_mode=kwargs.get("loss_mode", "s"))
@@ -324,7 +346,7 @@ class TotalLossCtl(eqx.Module):
         else:
             self.reach_layer = None
         self.lam_reach = reach_cfg.get("weight", 0.0)
-        self.reach_splits = reach_cfg.get("splits", {})
+        self.reach_splits = dict(reach_cfg.get("splits") or {})
 
     def __call__(self, model: T_controller, X, U, enable_reach, key, step_weights, reach_eps=0.0, reach_bs=32):
         # Controller training uses only the rollout loss unless reachability is enabled.
@@ -345,11 +367,11 @@ class TotalLossCtl_quad(TotalLossCtl):
     mse_layer: MSELossCtl_quad
     reach_layer: Optional[ReachabilityPenalty_quad]
 
-    def __init__(self, mode: str, state_dim: int, action_dim: int, reach_cfg: dict, dyn_frequency: float, ct_dyn: Continuous_T_Dynamics, *args, **kwargs):
+    def __init__(self, mode: str, state_dim: int, action_dim: int, reach_cfg: dict, dyn_frequency: float, ct_dyn: Continuous_Quad_Dynamics, *args, **kwargs):
         self.mse_layer = MSELossCtl_quad(ct_dyn, loss_mode=kwargs.get("loss_mode", "s"))
         if reach_cfg.get("mode", "none") != "none":
             self.reach_layer = ReachabilityPenalty_quad(mode, state_dim, action_dim, reach_cfg, dyn_frequency, ct_dyn=ct_dyn, *args, **kwargs)
         else:
             self.reach_layer = None
         self.lam_reach = reach_cfg.get("weight", 0.0)
-        self.reach_splits = reach_cfg.get("splits", {})
+        self.reach_splits = dict(reach_cfg.get("splits") or {})

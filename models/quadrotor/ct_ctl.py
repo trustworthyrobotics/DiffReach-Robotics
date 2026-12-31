@@ -178,16 +178,11 @@ class MLP_Controller(Base_Controller):
         if self.enforce_action_bounds:
             lo, hi = self.action_bounds[0], self.action_bounds[1]
             # we use sigmoid to replace tanh because jax_verify does not handle tanh well
-            u = 0.5 * (hi + lo) + 0.5 * (hi - lo) * (2 * jax.nn.sigmoid(2 * raw) - 1)
-            if self.enable_standardization:
-                # unstandardize
-                u = u * self.u_std + self.u_mean
-            return u * self.action_scales
-        else:
-            if self.enable_standardization:
-                # unstandardize
-                raw = raw * self.u_std + self.u_mean
-            return raw * self.action_scales
+            # The configured bounds already use physical action units.
+            return lo + (hi - lo) * jax.nn.sigmoid(2 * raw)
+        if self.enable_standardization:
+            raw = raw * self.u_std + self.u_mean
+        return raw * self.action_scales
 
     def forward_batchless_single_input(self, inp):
         x = inp[:self.Dx]

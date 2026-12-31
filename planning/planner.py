@@ -1,6 +1,6 @@
 # planners_base_jax.py
 from __future__ import annotations
-from typing import Callable, Dict, Tuple, Optional
+from typing import Callable, Dict, Tuple
 
 import jax
 import jax.numpy as jnp
@@ -46,6 +46,8 @@ class SamplingPlannerBase(eqx.Module):
         self.eval_fn         = evaluate_traj_fn
         self.action_dim      = int(planning_config["action_dim"])
         self.n_sample        = int(planning_config["n_sample"])
+        if self.n_sample < 1:
+            raise ValueError("n_sample must be positive")
         self.horizon    = int(planning_config["horizon"])
         self.n_update_iter   = int(planning_config["n_update_iter"])
         self.action_lower_lim= jnp.asarray(action_lower_lim)
@@ -75,59 +77,58 @@ class SamplingPlannerBase(eqx.Module):
         return rewards, {"model_out":state_seqs, "eval_out":eval_out}
 
     def _GD_refine(self, state_cur:Array, act_seqs:Array, *args, **kwargs)->Tuple[Array,Array,Dict]:
-        """Optional gradient-based refinement."""
-        lr_schedule = optax.constant_schedule(self.lr)
-        optim = optax.chain(optax.clip_by_global_norm(1.0), optax.adam(learning_rate=lr_schedule))
-        opt_state = optim.init(eqx.filter(act_seqs, eqx.is_inexact_array))
-        @eqx.filter_jit
-        def opt_step(act_seq, opt_state):
-            def loss_fn(_act_seq):
-                rewards, aux = self._evaluate(state_cur, _act_seq[None,...], self.reach_refine_config, *args, **kwargs)
-                return -rewards.sum(), aux
+        """Refine one (H, Du) sequence and evaluate the last projected update."""
+        optim = optax.chain(optax.clip_by_global_norm(1.0), optax.adam(self.lr))
 
-            (loss, aux), grads = eqx.filter_value_and_grad(loss_fn, has_aux=True)(act_seq)
-            updates, opt_state = optim.update(grads, opt_state, params=eqx.filter(act_seq, eqx.is_inexact_array))
-            act_seq = eqx.apply_updates(act_seq, updates)
-            # clip back into box
-            act_seq = self._clip_actions(act_seq)
-            return act_seq, opt_state, loss, aux
+        def loss_fn(actions):
+            rewards, _ = self._evaluate(state_cur, actions[None, ...], self.reach_refine_config, *args, **kwargs)
+            return -rewards.sum()
 
-        for _ in range(self.n_refine_iter):
-            act_seqs, opt_state, loss, aux = opt_step(act_seqs, opt_state)
+        def opt_step(_, carry):
+            actions, opt_state = carry
+            grads = jax.grad(loss_fn)(actions)
+            updates, opt_state = optim.update(grads, opt_state, params=actions)
+            actions = self._clip_actions(optax.apply_updates(actions, updates))
+            return actions, opt_state
+
+        if self.n_refine_iter > 0:
+            act_seqs, _ = lax.fori_loop(
+                0, self.n_refine_iter, opt_step, (act_seqs, optim.init(act_seqs))
+            )
         rewards, aux = self._evaluate(state_cur, act_seqs[None,...], self.reach_refine_config, *args, **kwargs)
         return act_seqs, rewards, aux
 
+    def _trajectory_result(self, state_cur, act_seq, skip, *args, **kwargs):
+        """Evaluate a bounded sequence with the final objective, even when skipping optimization."""
+        if self.enable_refinement and not skip:
+            act_seq, rewards, aux = self._GD_refine(state_cur, act_seq, *args, **kwargs)
+        else:
+            config = self.reach_refine_config if self.enable_refinement else self.reach_config
+            rewards, aux = self._evaluate(state_cur, act_seq[None, ...], config, *args, **kwargs)
+        return {
+            "act_seq": act_seq,
+            "state_seq": aux["model_out"][0],
+            "reward": rewards[0],
+            "aux": aux,
+        }
+
     # entry point for planners; subclasses must implement the algorithmic loop
     def plan(self, key:PRNGKey, state_cur:Array, init_action_seq:Array, *args, **kwargs)->Tuple[PRNGKey,Dict]:
-        """Return (key, result_dict) with at least {'act_seq':(H,Du), 'best_reward':...}."""
+        """Return the advanced key and the selected trajectory with its final reward."""
         raise NotImplementedError
 
     def trajectory_optimization(self, key:PRNGKey, state_cur:Array, init_action_seq:Array, skip:bool=False, *args, **kwargs)->Dict:
         if skip:
-            # evaluate the given init_action_seq (1,H,Du)
-            reach_config = self.reach_refine_config if self.enable_refinement else self.reach_config
-            rewards, aux = self._evaluate(state_cur, init_action_seq[None,...], reach_config, *args, **kwargs)
-            state_seq = aux["model_out"][0]  # (H,Ds)
-            rewards = rewards[0]
-            return {
-                "act_seq": init_action_seq,
-                "state_seq": state_seq,
-                "reward": rewards,
-                "aux": aux,
-            }
+            return self._trajectory_result(state_cur, self._clip_actions(init_action_seq), True, *args, **kwargs)
         key, out = self.plan(key, state_cur, init_action_seq, *args, **kwargs)
         return out
 
 class MPPIPlanner(SamplingPlannerBase):
     """Model Predictive Path Integral (MPPI) planner.
 
-    Config keys (in addition to SamplingPlannerBase):
-      OPTIONAL:
-        - reward_weight: float (inverse temperature λ; default 10.0)
-          # aliases for convenience:
-          - mppi_lambda, temperature (uses 1/temperature if provided)
-          If True, return the softmax-weighted mean trajectory as the final candidate.
-          The best sampled trajectory is always returned in 'act_seq_best'.
+    Each update weights clipped samples by softmax(reward * reward_weight).
+    With use_last, refine or evaluate the last weighted mean. Otherwise
+    start from the best sample across all iterations.
     """
     reward_weight: float = eqx.field(static=True)
     noise_level: float = eqx.field(static=True)
@@ -175,9 +176,9 @@ class MPPIPlanner(SamplingPlannerBase):
 
         Returns:
           key, {
-            'act_seq': (H,Du)  # chosen sequence (last iter seq if use_last else best sample)
+            'act_seq': (H,Du)  # chosen sequence after optional refinement
             'state_seq': (H,Ds)  # resulting state sequence from rollout
-            'best_reward': float
+            'reward': scalar, 'aux': rollout and evaluation outputs for a batch of one
             'iter_reward_max': (T,), 'iter_reward_mean': (T,)
           }
         """
@@ -236,20 +237,11 @@ class MPPIPlanner(SamplingPlannerBase):
         else:
             act_seq_choice = best_seq
         act_seq_choice = self._clip_actions(act_seq_choice)
-        if self.enable_refinement:
-            act_seq_choice, rewards, _aux = self._GD_refine(state_cur, act_seq_choice, *args, **kwargs)
-        else:
-            rewards, _aux = self._evaluate(state_cur, act_seq_choice[None,...], self.reach_config, *args, **kwargs)  # (B,)
-        state_seq = _aux["model_out"][0]  # (H,Ds)
-        rewards = rewards[0]
 
         out = {
-            "act_seq": act_seq_choice,      # main action sequence to execute
-            "state_seq": state_seq,         # resulting state sequence from rollout
-            "reward": rewards,
+            **self._trajectory_result(state_cur, act_seq_choice, False, *args, **kwargs),
             "iter_reward_max": logs["reward_max"],
             "iter_reward_mean": logs["reward_mean"],
-            "aux": _aux,
         }
         return key, out
 
@@ -257,14 +249,17 @@ class MPPIPlanner(SamplingPlannerBase):
 class CEMPlanner(SamplingPlannerBase):
     """Cross-Entropy Method (CEM) planner.
 
-    Config keys (in addition to SamplingPlannerBase):
+    Fit a Gaussian over flattened (H, Du) trajectories. With use_last,
+    select the final mean. Otherwise compare it to the best sample over
+    all updates, preferring the mean on ties, before optional refinement.
+
+    Required CEM config keys:
+        - elite_ratio: float in (0,1]
+        - min_n_elites: int >=1
       OPTIONAL:
-        - elite_ratio: float in (0,1] (default 0.05)
-        - min_n_elites: int >=1 (default 10)
         - use_full_cov: bool (default False)  # True=(P,P) covariance, False=diag length P
         - cov_jitter: float (default 1e-6)    # numerical stability
-        - init_mean: Optional[Array (H,Du)]   # if absent, use 'init_action_seq' at call
-        - init_cov_scale: float (default 0.25)# scale^2 * (box_range^2) as initial variance
+        - init_cov_scale: float (default 0.25)  # initial variance = scale * box_range^2
         - mean_momentum: float in [0,1] (default 0.0)  # EMA on mean updates
         - cov_momentum: float in [0,1] (default 0.0)   # EMA on covariance updates
     """
@@ -303,13 +298,14 @@ class CEMPlanner(SamplingPlannerBase):
         # mean
         mean = self._flatten(init_action_seq)
 
-        # variance from box range
-        box_rng = (self.action_upper_lim - self.action_lower_lim)  # (Du,)
-        diag_du = (self.init_cov_scale * (box_rng**2)).repeat(H)   # (P,)
+        # Flatten in the same time-major order as the sampled actions.
+        box_rng = self.action_upper_lim - self.action_lower_lim
+        variance = self.init_cov_scale * jnp.square(box_rng)
+        diag = self._flatten(jnp.broadcast_to(variance, (H, Du)))
         if self.use_full_cov:
-            cov = jnp.diag(diag_du)
+            cov = jnp.diag(diag)
         else:
-            cov = diag_du
+            cov = diag
         return mean, cov
 
     def _sample_gaussian(
@@ -319,8 +315,12 @@ class CEMPlanner(SamplingPlannerBase):
         P = mean.shape[0]
         if self.use_full_cov:
             key, k = jax.random.split(key)
-            # ensure PSD
-            cov_psd = cov + self.cov_jitter*jnp.eye(P, dtype=mean.dtype)
+            # Few elites give a rank-deficient fit. Keep the diagonal shift
+            # representable even when the configured jitter rounds away.
+            finfo = jnp.finfo(cov.dtype)
+            floor = jnp.maximum(finfo.tiny, finfo.eps * jnp.trace(cov))
+            jitter = jnp.maximum(self.cov_jitter, floor)
+            cov_psd = cov + jitter * jnp.eye(P, dtype=cov.dtype)
             L = jnp.linalg.cholesky(cov_psd)
             z = jax.random.normal(k, (n, P), dtype=mean.dtype)
             x = z @ L.T + mean[None, :]
@@ -355,33 +355,26 @@ class CEMPlanner(SamplingPlannerBase):
         H, Du = self.horizon, self.action_dim
         P = H*Du
         B = self.n_sample
-        n_elite = int(max(int(self.elite_ratio * self.n_sample), self.min_n_elites))
+        n_elite = min(B, max(1, int(self.elite_ratio * B), self.min_n_elites))
 
         mean0, cov0 = self._init_mean_cov(init_action_seq)
 
         # For tracking the single best sample (optional)
-        best_sample0 = self._flatten(init_action_seq)
+        best_sample0 = self._flatten(self._clip_actions(init_action_seq))
         best_reward0 = -jnp.inf
 
         def one_iter(carry, it):
             key, mean, cov, best_sample, best_reward = carry
 
-            # sample
-            key, X = self._sample_gaussian(key, mean, cov, B)   # (B,P)
-            A = self._unflatten(X)                               # (B,H,Du)
-            # clamp samples to box
-            A = jnp.clip(
-                A,
-                self.action_lower_lim[None,None,:],
-                self.action_upper_lim[None,None,:],
-            )
-
-            # evaluate
-            rewards, _ = self._evaluate(state_cur, A, self.reach_config, *args, **kwargs)           # (B,)
+            # Fit and track exactly the bounded trajectories we score.
+            key, samples = self._sample_gaussian(key, mean, cov, B)
+            actions = self._clip_actions(self._unflatten(samples))  # (B,H,Du)
+            candidates = self._flatten(actions)                     # (B,P)
+            rewards, _ = self._evaluate(state_cur, actions, self.reach_config, *args, **kwargs)
 
             # update best sample
             argmax = jnp.argmax(rewards)
-            sample_star = X[argmax]
+            sample_star = candidates[argmax]
             reward_star = rewards[argmax]
             take_new = reward_star > best_reward
             best_sample = jnp.where(take_new, sample_star, best_sample)
@@ -389,7 +382,7 @@ class CEMPlanner(SamplingPlannerBase):
 
             # select elites
             idx = jnp.argsort(rewards)[::-1][:n_elite]
-            elites = X[idx]                                      # (E,P)
+            elites = candidates[idx]                              # (E,P)
 
             # fit distribution
             mean_fit, cov_fit = self._fit_elites(elites)
@@ -404,7 +397,7 @@ class CEMPlanner(SamplingPlannerBase):
                 cov_new = cov_new + self.cov_jitter
 
             # clamp mean in box (reshape then flatten)
-            mean_new = self._flatten(jnp.clip(self._unflatten(mean_new), self.action_lower_lim[None,None,:], self.action_upper_lim[None,None,:],)).reshape(-1)
+            mean_new = self._flatten(self._clip_actions(self._unflatten(mean_new)))
 
             logs = {
                 "reward_max": rewards.max(),
@@ -418,32 +411,14 @@ class CEMPlanner(SamplingPlannerBase):
             one_iter, carry0, jnp.arange(self.n_update_iter)
         )
 
-        if self.use_last:
-            # final candidate = mean of the last iteration (standard CEM practice)
-            act_seq_choice = jnp.clip(self._unflatten(meanT), self.action_lower_lim[None, :], self.action_upper_lim[None, :],)
-        else:
-            final_seq = jnp.clip(self._unflatten(meanT), self.action_lower_lim[None, :], self.action_upper_lim[None, :],)
-            # evaluate the final candidate (optional)
-            best_rewards_final, aux_final = self._evaluate(state_cur, final_seq[None, ...], self.reach_config, *args, **kwargs)  # (1,)
-
-            final_vs_tracked_better = best_rewards_final[0] >= best_rewardT
-            act_seq_choice = jax.lax.select(final_vs_tracked_better, final_seq, self._unflatten(best_sampleT))
-
-        act_seq_choice = self._clip_actions(act_seq_choice)
-        if self.enable_refinement:
-            act_seq_choice, rewards, _aux = self._GD_refine(state_cur, act_seq_choice, *args, **kwargs)
-        else:
-            rewards, _aux = self._evaluate(state_cur, act_seq_choice[None,...], self.reach_config, *args, **kwargs)  # (B,)
-        state_seq = _aux["model_out"][0]  # (H,Ds)
-        rewards = rewards[0]
-
+        act_seq_choice = self._clip_actions(self._unflatten(meanT))
+        if not self.use_last:
+            final_rewards, _ = self._evaluate(state_cur, act_seq_choice[None, ...], self.reach_config, *args, **kwargs)
+            act_seq_choice = lax.select(final_rewards[0] >= best_rewardT, act_seq_choice, self._unflatten(best_sampleT))
         out = {
-            "act_seq": act_seq_choice,      # main action sequence to execute
-            "state_seq": state_seq,         # resulting state sequence from rollout
-            "reward": rewards,
+            **self._trajectory_result(state_cur, act_seq_choice, False, *args, **kwargs),
             "iter_reward_max": logs["reward_max"],
             "iter_reward_mean": logs["reward_mean"],
             "iter_elite_reward_mean": logs["elite_reward_mean"],
-            "aux": _aux,
         }
         return key, out

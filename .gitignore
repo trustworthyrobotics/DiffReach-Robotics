@@ -12,3 +12,5 @@ exp_qual/
 */dep/
 experiments_rebuttal/
 jax_cache/
+/.venv/
+/.pytest_cache/

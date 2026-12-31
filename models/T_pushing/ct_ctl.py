@@ -85,8 +85,9 @@ class T_controller(eqx.Module):
             x_obj = x[:self.Ds]  # object state
             x_pusher = x[self.Ds:]  # pusher position
             if self.pred_mode == "state":
-                x_rel = x_obj - x_pusher.repeat(self.Ds // self.Du, axis=-1)
-                x_target_rel = x_target[:self.Ds] - x_pusher.repeat(self.Ds // self.Du, axis=-1)
+                offset = jnp.tile(x_pusher, self.Ds // self.Du)
+                x_rel = x_obj - offset
+                x_target_rel = x_target[:self.Ds] - offset
             elif self.pred_mode == "pose":
                 x_rel = jnp.concatenate([x_obj[:self.Du] - x_pusher, x_obj[self.Du:]], axis=-1)
                 x_target_rel = jnp.concatenate([x_target[:self.Du] - x_pusher, x_target[self.Du:]], axis=-1)

@@ -3,8 +3,6 @@ from __future__ import annotations
 from typing import Optional, Dict, Any
 import os
 
-import wandb
-
 
 class Logger:
     """Duck-typed logger API used by Trainer."""
@@ -32,12 +30,15 @@ class PrintLogger(Logger):
 
 class WandbLogger(Logger):
     def __init__(self, *, config: dict, train_mode: str = "dt_dyn"):
+        import wandb
+
         wandb_cfg = config[f"train_{train_mode}"]["wandb"]
         project = wandb_cfg["project"]
         name = wandb_cfg["run_name"]
         mode = wandb_cfg["mode"]
         self.run = wandb.init(project=project, name=name,
                               mode=mode, config=config)
+        self.run.define_metric("*", step_metric="global_step")
 
     def log(self, kv, step=None):
         # Ensure plain Python scalars
@@ -47,12 +48,15 @@ class WandbLogger(Logger):
                 safe[k] = float(v)
             except Exception:
                 safe[k] = v
-        self.run.log(safe, step=step)
+        # Iteration and epoch records can share a training step.
+        if step is not None:
+            safe["global_step"] = step
+        self.run.log(safe)
 
     def save(self, path: str):
         # Upload a file as an artifact-like attachment
         if os.path.exists(path):
-            wandb.save(path)
+            self.run.save(path)
 
     def finish(self):
         self.run.finish()

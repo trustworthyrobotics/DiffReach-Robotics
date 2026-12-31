@@ -13,8 +13,8 @@ from models.T_pushing.dt_dyn import T_Dynamics
 
 class Continuous_T_Dynamics(T_Dynamics):
     frequency: float = eqx.field(static=True)
-    dt: Array = eqx.field(static=True)
-    dt0: Array = eqx.field(static=True)
+    dt: float = eqx.field(static=True)
+    dt0: float = eqx.field(static=True)
     stepsize_controller: diffrax.Controller = eqx.field(static=True)
 
     def __init__(
@@ -28,8 +28,8 @@ class Continuous_T_Dynamics(T_Dynamics):
         super().__init__(data_cfg, train_cfg, key, *args, **kwargs)
         frequency = train_cfg.get("frequency", 10)
         self.frequency = float(frequency)
-        self.dt = jnp.array(1.0 / frequency, dtype=jnp.float32)
-        self.dt0 = jnp.array(self.dt / 5, dtype=jnp.float32)
+        self.dt = 1.0 / self.frequency
+        self.dt0 = self.dt / 5
         if train_cfg.get("ode_step_size_controller", "pid") == "const":
             self.stepsize_controller = diffrax.ConstantStepSize()
         else:
@@ -41,7 +41,7 @@ class Continuous_T_Dynamics(T_Dynamics):
             x_obj = x[:self.Ds]  # object state
             x_pusher = x[self.Ds:]  # pusher position
             if self.pred_mode == "state":
-                x_rel = x_obj - x_pusher.repeat(self.Ds // self.Du, axis=-1)
+                x_rel = x_obj - jnp.tile(x_pusher, self.Ds // self.Du)
             elif self.pred_mode == "pose":
                 x_rel = jnp.concatenate([x_obj[:self.Du] - x_pusher, x_obj[self.Du:]], axis=-1)
             dx_obj = x_rel + self.mlp(jnp.concatenate([x_rel, u], axis=-1))

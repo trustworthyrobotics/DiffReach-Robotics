@@ -86,21 +86,18 @@ class Quad_Dynamics(eqx.Module):
         return jax.vmap(self.forward_batchless)(x, u)
 
     def forward_batchless(self, x: Array, u: Array) -> Array:
+        pos, vel = x[:-self.Dv], x[-self.Dv:]
+        vel_input = vel
         if self.enable_standardization:
-            # standardize
-            x = (x - self.x_mean) / self.x_std
+            vel_input = (vel - self.x_mean[-self.Dv:]) / self.x_std[-self.Dv:]
             u = (u - self.u_mean) / self.u_std
-        pos = x[:self.Dx - self.Dv]
-        vel = x[self.Dx - self.Dv:self.Dx]
-        inp = jnp.concatenate([vel, u], axis=-1)  # (3+3,)
-        delta_vel = self.mlp(inp)  # (3,)
+        delta_vel = self.mlp(jnp.concatenate([vel_input, u]))
+        if self.enable_standardization:
+            # A velocity difference needs only a scale. Integrate in physical units.
+            delta_vel = delta_vel * self.x_std[-self.Dv:]
         new_vel = vel + delta_vel
         new_pos = pos + 0.5 * (vel + new_vel) * self.dt
-        x_next = jnp.concatenate([new_pos, new_vel], axis=-1)  # (6,)
-        if self.enable_standardization:
-            # unstandardize
-            x_next = x_next * self.x_std + self.x_mean
-        return x_next
+        return jnp.concatenate([new_pos, new_vel])
 
     # --------------------------- batchless onnx for JAX ---------------------------
     def forward_batchless_single_input(self, inp):

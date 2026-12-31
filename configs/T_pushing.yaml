@@ -78,7 +78,7 @@ train_dt_dyn:
     # batch_size: 8
   batch_size: 128
   wandb:
-    enabled: true
+    enabled: false
     project: "${settings.task_name}_dt_dyn"
     run_name: "certified"        # run name for wandb
     mode: "online"               # {"online","offline","disabled"}
@@ -126,7 +126,7 @@ train_ct_dyn:
     sr_window_size: ${reachability.sr_window_size}
   batch_size: 128
   wandb:
-    enabled: true
+    enabled: false
     project: "${settings.task_name}_ct_dyn"
     run_name: "certified"        # run name for wandb
     mode: "online"               # {"online","offline","disabled"}
@@ -178,7 +178,7 @@ train_ct_ctl:
 
   batch_size: 128
   wandb:
-    enabled: true
+    enabled: false
     project: "${settings.task_name}_ct_ctl"
     run_name: "certified"        # run name for wandb
     mode: "online"               # {"online","offline","disabled"}
@@ -197,17 +197,6 @@ reachability:
 
 testing:
   mode: "certified" # {"certified","regular"}
-  # # certified test models
-  # certified:
-  #   ct_dyn_dir: "${train_ct_dyn.out_dir}/lr0.003_mid_0.08_0.05_0.003_True_20260127_051024"
-  #   dt_dyn_dir: "${train_dt_dyn.out_dir}/[96,_96,_96]_log_cos_128_mid_1_0.6_eps0.08_0.05_w0.003_j0.0_True_True_20260127_221448"
-  #   ct_ctl_dir: "${train_ct_ctl.out_dir}/log_10_lr0.001_tu_False_True_mid_0.03_0.01_0.001_True_20260128_034342"
-
-  # # regular test models
-  # regular:
-  #   ct_dyn_dir: "${train_ct_dyn.out_dir}/lr0.003_none_0.08_0.05_0.002_True_20260127_221601"
-  #   dt_dyn_dir: "${train_dt_dyn.out_dir}/[96,_96,_96]_log_cos_128_none_1_0.6_eps0.08_0.05_w0.0025_j0.0_True_True_20260127_225748"
-  #   ct_ctl_dir: "${train_ct_ctl.out_dir}/log_10_lr0.001_tu_False_True_none_0.05_0.03_0.001_True_20260128_045222"
 
   # certified test models
   certified:

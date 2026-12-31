@@ -9,13 +9,10 @@ from matplotlib.animation import FuncAnimation, PillowWriter
 import jax
 import jax.numpy as jnp
 
-import sys
-sys.path.append('DiffReach')
-from DiffReach.src.reachability import DT_Plan_Reach
-from DiffReach.src.utils.box_set import calculate_volume, prepare_initial_set_v2
+from utils.diffreach import DT_Plan_Reach, calculate_volume, prepare_initial_set_v2
 
-from utils.T_pushing import hole_to_walls_aabbs, detect_T_hole_interaction, detect_T_hole_interaction_set
-from utils.misc import box_corners_nd, box_corners_nd_jax
+from utils.T_pushing import hole_to_walls_aabbs, detect_T_hole_interaction
+from utils.misc import box_corners_nd_jax
 from envs.T_pushing.t_sim import get_t_comp_centers_w_com, gen_vertices_from_poses
 
 def _gen_pose_list(num_test, seed, x_bound, y_bound, theta_bound=None, theta_factor=1):
@@ -96,10 +93,10 @@ def make_rollout_and_reward_fns(
     horizon = planning_config["horizon"]
     cost_norm = planning_config["cost_norm"]
     only_final_cost = planning_config["only_final_cost"]
-    reach_config = planning_config.get("reach_in_obj", {})
+    base_reach_config = planning_config.get("reach_in_obj", {})
     refine_config = planning_config.get("refinement", {})
     reach_refine_config = refine_config.get("reach_in_obj", {})
-    enable_reach = reach_config.get("enable", False) or (refine_config.get('enable', False) and reach_refine_config.get("enable", False))
+    enable_reach = base_reach_config.get("enable", False) or (refine_config.get('enable', False) and reach_refine_config.get("enable", False))
 
     scale = data_config.get("scale", 1.0)
 
@@ -111,7 +108,7 @@ def make_rollout_and_reward_fns(
             return jnp.concatenate([state_next, action_next], axis=-1)
 
         reach_analyzer = DT_Plan_Reach(f_wrapper, state_dim=dt_dyn.Dx, action_dim=dt_dyn.Du, nn_dyn=True, n_steps_per_plan=1, step_size=1)
-        eps = reach_config.get("eps", 0.05)
+        default_eps = base_reach_config.get("eps", 0.05)
 
         _calculate_volume = lambda lo, up: calculate_volume(lo, up, union_init=False, mode='sum')
 
@@ -134,38 +131,26 @@ def make_rollout_and_reward_fns(
         h_wall = jnp.array(h_wall) / scale
 
         enforce_reach_steps = hole_config.get("enforce_reach_steps", horizon) + 1
-        # def _detect_interaction_set(r_lo, r_up):
-        #     r_lo = r_lo[:enforce_reach_steps, :]  # [horizon, 3]
-        #     r_up = r_up[:enforce_reach_steps, :]  # [horizon, 3]
-        #     # r_lo, r_up: [horizon, 3]
-        #     c_T_lo = c_T_ori + r_lo[..., None, 0:2] # [horizon, 2, 2]
-        #     c_T_up = c_T_ori + r_up[..., None, 0:2] # [horizon, 2, 2]
-        #     angle_T_lo = jnp.concatenate([r_lo[..., 2:3], r_lo[..., 2:3]+jnp.pi/2], axis=-1) # [horizon, 2]
-        #     angle_T_up = jnp.concatenate([r_up[..., 2:3], r_up[..., 2:3]+jnp.pi/2], axis=-1) # [horizon, 2]
-        #     interact, _ = detect_T_hole_interaction_set(c_wall, h_wall, c_T_lo, c_T_up, h_T, angle_T_lo, angle_T_up) # [horizon]
-        #     return interact
 
         def _detect_interaction_set(r_lo, r_up):
             # r_lo, r_up: [horizon, 3]
             r_lo = r_lo[:enforce_reach_steps, :3]  # [horizon, 3]
             r_up = r_up[:enforce_reach_steps, :3]  # [horizon, 3]
-            sample_states = box_corners_nd_jax(r_lo, r_up).reshape(-1, *r_lo.shape[1:])  # [n * horizon, 3]
+            corners = box_corners_nd_jax(r_lo, r_up)
+            sample_states = corners.reshape(-1, 3)
 
             c_T = c_T_ori + sample_states[..., None, 0:2] # [n * horizon, 2, 2]
             angle_T = jnp.concatenate([sample_states[..., 2:3], sample_states[..., 2:3]+jnp.pi/2], axis=-1) # [n * horizon, 2]
-            interact, margin = detect_T_hole_interaction(c_wall, h_wall, c_T, h_T, angle_T) # [n * horizon]
-            interact = jnp.any(interact.reshape(-1, enforce_reach_steps), axis=0)  # [horizon]
-            margin = margin.reshape(-1, enforce_reach_steps).max(axis=0)  # [horizon]
-            return margin
+            _, margin = detect_T_hole_interaction(c_wall, h_wall, c_T, h_T, angle_T)
+            return margin.reshape(corners.shape[:2]).max(axis=0)
 
         def _detect_interaction(state_seq):
             # state_seq: [horizon, 3]
             c_T = c_T_ori + state_seq[..., None, 0:2] # [horizon, 2, 2]
             angle_T = jnp.concatenate([state_seq[..., 2:3], state_seq[..., 2:3]+jnp.pi/2], axis=-1) # [horizon, 2]
-            interact, margin = detect_T_hole_interaction(c_wall, h_wall, c_T, h_T, angle_T) # [horizon]
+            _, margin = detect_T_hole_interaction(c_wall, h_wall, c_T, h_T, angle_T) # [horizon]
             return margin
         penalty_factor = hole_config.get("penalty", 2.0)
-        pass
 
     # [state_dim], [n_sample, horizon, action_dim] -> [n_sample, horizon, state_dim]
     def rollout_fn(state_cur: jnp.ndarray, act_seqs: jnp.ndarray, reach_config: dict) -> jnp.ndarray:
@@ -173,10 +158,12 @@ def make_rollout_and_reward_fns(
         state_seqs = dt_dyn.rollout(state_cur, act_seqs)
         enable_reach = reach_config.get("enable", False)
         if enable_reach:
-            reach_info = cal_reach(state_cur, act_seqs, splits_cfg = reach_config.get("splits", {}))
+            splits_cfg = reach_config.get("splits", reach_config.get("splits_cfg", {}))
+            eps = reach_config.get("eps", default_eps)
+            reach_info = cal_reach(state_cur, act_seqs, splits_cfg, eps)
         return state_seqs, reach_info if enable_reach else {}
 
-    def cal_reach(state_cur: jnp.ndarray, act_seqs: jnp.ndarray, splits_cfg: dict) -> jnp.ndarray:
+    def cal_reach(state_cur: jnp.ndarray, act_seqs: jnp.ndarray, splits_cfg: dict, eps: float) -> jnp.ndarray:
         B = act_seqs.shape[0]
         Da = dt_dyn.Du
         T = act_seqs.shape[1]

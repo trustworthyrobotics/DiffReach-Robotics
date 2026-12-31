@@ -8,10 +8,7 @@ import jax
 import jax.numpy as jnp
 import jax.random as jrandom
 
-import sys
-sys.path.append('DiffReach')
-from DiffReach.src.reachability import DT_Plan_Reach
-from DiffReach.src.utils.box_set import calculate_volume, prepare_initial_set_v2
+from utils.diffreach import DT_Plan_Reach, calculate_volume, prepare_initial_set_v2
 
 from utils.misc import box_corners_nd_jax
 
@@ -69,10 +66,10 @@ def make_rollout_and_reward_fns(
     horizon = planning_config["horizon"]
     cost_norm = planning_config["cost_norm"]
     only_final_cost = planning_config["only_final_cost"]
-    reach_config = planning_config.get("reach_in_obj", {})
+    base_reach_config = planning_config.get("reach_in_obj", {})
     refine_config = planning_config.get("refinement", {})
     reach_refine_config = refine_config.get("reach_in_obj", {})
-    enable_reach = reach_config.get("enable", False) or (refine_config.get('enable', False) and reach_refine_config.get("enable", False))
+    enable_reach = base_reach_config.get("enable", False) or (refine_config.get('enable', False) and reach_refine_config.get("enable", False))
 
     if enable_reach:
         # reachability part
@@ -83,7 +80,7 @@ def make_rollout_and_reward_fns(
 
 
         reach_analyzer = DT_Plan_Reach(f_wrapper, state_dim=dt_dyn.Dx, action_dim=dt_dyn.Du, nn_dyn=True, n_steps_per_plan=1, step_size=1)
-        eps = reach_config.get("eps", 0.05)
+        default_eps = base_reach_config.get("eps", 0.05)
 
         _calculate_volume = lambda lo, up: calculate_volume(lo, up, union_init=False, mode='sum')
 
@@ -119,10 +116,12 @@ def make_rollout_and_reward_fns(
         state_seqs = dt_dyn.rollout(state_cur, act_seqs)
         enable_reach = reach_config.get("enable", False)
         if enable_reach:
-            reach_info = cal_reach(state_cur, act_seqs, splits_cfg=reach_config.get("splits_cfg", {}))
+            splits_cfg = reach_config.get("splits", reach_config.get("splits_cfg", {}))
+            eps = reach_config.get("eps", default_eps)
+            reach_info = cal_reach(state_cur, act_seqs, splits_cfg, eps)
         return state_seqs, reach_info if enable_reach else {}
 
-    def cal_reach(state_cur: jnp.ndarray, act_seqs: jnp.ndarray, splits_cfg: dict) -> jnp.ndarray:
+    def cal_reach(state_cur: jnp.ndarray, act_seqs: jnp.ndarray, splits_cfg: dict, eps: float) -> jnp.ndarray:
         B = act_seqs.shape[0]
         Da = dt_dyn.Du
         T = act_seqs.shape[1]
@@ -162,10 +161,10 @@ def make_rollout_and_reward_fns(
         if enable_obstacle:
             if enable_reach:
                 enforce_reach_steps = obstacle_config.get("enforce_reach_steps", horizon) + 1
-                dt_state_dim = dt_dyn.Ds
-                r_lo = reach_aux["r_lo"][:, :enforce_reach_steps, :dt_state_dim]  # [B,horizon, dt_state_dim]
-                r_up = reach_aux["r_up"][:, :enforce_reach_steps, :dt_state_dim]  # [B,horizon, dt_state_dim]
-                sample_states = box_corners_nd_jax(r_lo, r_up).reshape(-1, *r_lo.shape[1:])  # [n * B, horizon, dt_state_dim]
+                # The obstacle heuristic depends only on position. Velocity corners repeat its costs.
+                r_lo = reach_aux["r_lo"][:, :enforce_reach_steps, :3]
+                r_up = reach_aux["r_up"][:, :enforce_reach_steps, :3]
+                sample_states = box_corners_nd_jax(r_lo, r_up).reshape(-1, *r_lo.shape[1:])  # [8 * B, steps, 3]
                 obs_costs = obstacle_cost_fn(sample_states).reshape(-1, state_seqs.shape[0])  # [n, B]
                 obs_costs = jnp.max(obs_costs, axis=0) * reach_config.get("collision_penalty", 1.0)  # [B]
                 obs_costs = obs_costs + obstacle_cost_fn(state_seqs) * penalty_factor

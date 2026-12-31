@@ -1,7 +1,6 @@
 # train.py
 from __future__ import annotations
 import os
-import yaml
 import jax
 # jax.config.update('jax_platforms', 'cpu')
 jax.config.update("jax_default_matmul_precision", "highest")
@@ -18,15 +17,16 @@ from training.losses_metrics import TotalLoss, TotalLossCtl, TotalLoss_quad, Tot
 from utils.logging import PrintLogger, WandbLogger
 
 
-def _save_ckpt(path_base: str, model, opt_state, step: int, cfg: dict):
+def _save_ckpt(path_base: str, model, opt_state, step: int, cfg: DictConfig):
     """Persist model weights plus lightweight training metadata."""
     os.makedirs(os.path.dirname(path_base) or ".", exist_ok=True)
     eqx.tree_serialise_leaves(path_base + ".eqx", model)
-    np.savez(path_base + ".npz", step=np.array(step), config=np.array([yaml.dump(OmegaConf.to_yaml(cfg))]))
+    np.savez(path_base + ".npz", step=np.array(step), config=np.array([OmegaConf.to_yaml(cfg, resolve=True)]))
 
 @hydra.main(config_path=os.path.join(os.getcwd(), "configs"), config_name="T_pushing.yaml", version_base=None)
 def main(config: DictConfig) -> None:
     settings_cfg = config["settings"]
+    seed = settings_cfg["seed"]
     train_mode = settings_cfg.get("train_mode", "dt_dyn")
     add_timestamp = settings_cfg.get("add_timestamp", False)
     assert train_mode in {"dt_dyn", "ct_dyn", "ct_ctl"}, f"Unknown train_mode: {train_mode}"
@@ -51,10 +51,10 @@ def main(config: DictConfig) -> None:
         from data.quadrotor.dataloader import build_loaders
     else:
         raise ValueError(f"Unknown task in config path: {task_name}")
-    train_loader, val_loader = build_loaders(data_cfg, tr_cfg, train_mode, seed=config["settings"]["seed"])
+    train_loader, val_loader = build_loaders(data_cfg, tr_cfg, train_mode, seed=seed)
 
     # Select the model/loss pair that matches the task and training mode.
-    key = jax.random.PRNGKey(config["settings"]["seed"])
+    key = jax.random.PRNGKey(seed)
     if "T_pushing" in task_name:
         if train_mode == "dt_dyn":
             from models.T_pushing.dt_dyn import T_Dynamics
@@ -74,7 +74,7 @@ def main(config: DictConfig) -> None:
         else:
             raise ValueError(f"Unknown train_mode: {train_mode}")
     elif "quadrotor" in task_name:
-        standardize = tr_cfg.get("standardize", True)
+        standardize = tr_cfg.get("standardize", False)
         stats = None
         if standardize:
             stats_path = os.path.join(tr_cfg["data_dir"], "norm_stats.npz")
@@ -124,6 +124,7 @@ def main(config: DictConfig) -> None:
         val_loader=val_loader,
         save_fn=_save_ckpt,
         cfg_full=config,
+        seed=seed,
         logger=logger,
         loss_fn=loss_fn,
     )

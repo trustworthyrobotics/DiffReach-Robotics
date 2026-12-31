@@ -83,7 +83,7 @@ train_dt_dyn:
     # batch_size: 8
   batch_size: 128
   wandb:
-    enabled: true
+    enabled: false
     project: "${settings.task_name}_dt_dyn"
     run_name: "certified"        # run name for wandb
     mode: "online"               # {"online","offline","disabled"}
@@ -134,7 +134,7 @@ train_ct_ctl:
 
   batch_size: 128
   wandb:
-    enabled: true
+    enabled: false
     project: "${settings.task_name}_ct_ctl"
     run_name: "certified"        # run name for wandb
     mode: "online"               # {"online","offline","disabled"}
@@ -153,15 +153,6 @@ reachability:
 
 testing:
   mode: "certified" # {"certified","regular"}
-  # # certified test models
-  # certified:
-  #   dt_dyn_dir: "${train_dt_dyn.out_dir}/log_cos_128_False_mid_eps0.5_0.3_w0.0015_20260128_080733"
-  #   ct_ctl_dir: "${train_ct_ctl.out_dir}/relu_[64,_64]_log_10_lr0.001_su_False_False_False_mid_0.02_0.01_0.0008_20260128_131552"
-
-  # # regular test models
-  # regular:
-  #   dt_dyn_dir: "${train_dt_dyn.out_dir}/log_cos_128_False_none_eps0.2_0.1_w0.0015_20260128_082835"
-  #   ct_ctl_dir: "${train_ct_ctl.out_dir}/relu_[64,_64]_log_10_lr0.001_su_False_False_False_none_0.03_0.02_0.0006_20260128_083615"
 
   # certified test models
   certified:
